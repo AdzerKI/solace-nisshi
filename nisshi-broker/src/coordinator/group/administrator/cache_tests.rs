@@ -18,7 +18,7 @@
 use nisshi_storage::ArcDynStorage;
 use pretty_assertions::assert_eq;
 
-use super::{rebalance_tests::null_storage, *};
+use super::{tests::join::null_storage, *};
 
 const FRESH_GROUPS: usize = 8;
 const LATEST_JOIN_GROUP_VERSION: i16 = 9;

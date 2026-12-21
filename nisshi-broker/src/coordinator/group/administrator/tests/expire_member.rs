@@ -19,8 +19,7 @@ use pretty_assertions::assert_eq;
 
 use super::super::*;
 
-const GROUP: &str = "group";
-pub(super) const SESSION_TIMEOUT_MS: i32 = 10_000;
+const SESSION_TIMEOUT_MS: i32 = 10_000;
 const REBALANCE_TIMEOUT_MS: i32 = 60_000;
 
 /// Returns the time `millis` after the start of a test.
@@ -196,104 +195,4 @@ fn expiring_a_member_of_a_stable_group_also_removes_those_past_the_sync_deadline
 
     assert_eq!(removed(&["lapsed", "unsynced"]), expiry);
     assert_eq!(vec!["leader".to_owned()], expired.member_ids());
-}
-
-#[test]
-fn settle_leaves_sessions_to_the_expire_member_step() {
-    let group = Wrapper::Formed(formed("leader", &[("leader", 0), ("follower", 0)], None));
-
-    let settled = group.clone().settle(GROUP, at(20_000));
-    assert_eq!(group, settled);
-
-    let settled = settle_with_sessions(group, GROUP, at(20_000));
-    assert!(settled.member_ids().is_empty());
-}
-
-#[test]
-fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
-    // Both sessions have lapsed. "joined" is parked until "absent" goes, and the join phase that
-    // then ends restarts its session.
-    let group = Wrapper::Forming(forming(
-        "joined",
-        &[("absent", 0), ("joined", 0)],
-        join_phase(at(60_000), &["joined"]),
-        None,
-    ));
-
-    let settled = settle_with_sessions(group, GROUP, at(20_000));
-
-    assert_eq!(vec!["joined".to_owned()], settled.member_ids());
-    assert_eq!(2, settled.generation_id());
-    assert_eq!(None, settled.join_phase());
-}
-
-#[test]
-fn expiry_that_starts_a_rebalance_keeps_the_members_that_synced() {
-    // Both sessions have lapsed. "synced" is parked until "late" goes, and the rebalance that then
-    // starts restarts its session.
-    let group = Wrapper::Forming(forming(
-        "late",
-        &[("late", 0), ("synced", 0)],
-        None,
-        pending_sync(at(60_000), &["late"]),
-    ));
-
-    let settled = settle_with_sessions(group, GROUP, at(20_000));
-
-    assert_eq!(vec!["synced".to_owned()], settled.member_ids());
-    assert_eq!(
-        Some(at(20_000) + Duration::from_millis(60_000)),
-        settled.join_phase().map(|join_phase| join_phase.deadline)
-    );
-}
-
-#[tokio::test]
-async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed() -> Result<()> {
-    let storage = super::storage("cluster", 111).await?;
-    let controller = Controller::with_storage(storage.clone())?;
-
-    let now = SystemTime::now();
-    let mut group = formed("leader", &[("leader", 0), ("lapsed", 0)], None);
-    for (member_id, last_contact) in [("leader", now), ("lapsed", now - Duration::from_secs(60))] {
-        if let Some(member) = group.members.get_mut(member_id) {
-            member.last_contact = Some(last_contact);
-        }
-    }
-
-    _ = storage
-        .update_group(GROUP, GroupDetail::from(&Wrapper::Formed(group)), None)
-        .await
-        .map_err(|error| Error::Message(format!("store the group: {error:?}")))?;
-
-    // A new member gets MEMBER_ID_REQUIRED at once, after the coordinator has settled the group.
-    let protocols = [JoinGroupRequestProtocol::default()
-        .name("range".into())
-        .metadata(Bytes::from_static(b"m"))];
-
-    _ = controller
-        .join(
-            9,
-            Some("client"),
-            None,
-            GROUP,
-            SESSION_TIMEOUT_MS,
-            Some(REBALANCE_TIMEOUT_MS),
-            "",
-            None,
-            "consumer",
-            Some(&protocols),
-            None,
-        )
-        .await?;
-
-    let (stored, _) = storage
-        .group_with_version(GROUP)
-        .await?
-        .ok_or_else(|| Error::Message(String::from("the group isn't stored")))?;
-
-    assert_eq!(
-        vec!["leader".to_owned()],
-        Wrapper::from_group_detail(stored).member_ids()
-    );
-    Ok(())
 }

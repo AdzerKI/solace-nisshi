@@ -4086,7 +4086,9 @@ mod tests {
     use super::*;
 
     mod expire_member;
+    pub(super) mod join;
     mod join_session_timeout;
+    mod session_expiry;
 
     #[test]
     fn partitions_by_topic_sorts_topics_and_keeps_partition_order() {
