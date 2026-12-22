@@ -359,9 +359,10 @@ where
 
 /// Expires each member whose session has lapsed by `monotonic_now`. The group stores each
 /// member's last contact as a wall-clock time, and `contacts` holds the instant at which this
-/// coordinator first read that value. A member's session lapses when the coordinator has read the
-/// same stored contact for longer than the session timeout, or when the group stores no contact for
-/// the member. The group refuses a member that is parked in a join or a sync.
+/// coordinator first read that value. A member's session lapses once the coordinator has read the
+/// same stored contact for the member's whole session timeout, as Kafka's timer fires at the
+/// deadline ([`TimingWheel`]), or when the group stores no contact for the member. The group
+/// refuses a member that is parked in a join or a sync.
 ///
 /// The wall clock only stamps contacts, and the stamps are only compared for equality, so a step
 /// of the wall clock, forward or back, changes no member's lapse, as in Kafka, which times
@@ -377,6 +378,7 @@ where
 /// member that has sent `SyncGroup`, and one that ends the join phase restarts every member's.
 /// The restart stamps a new contact, which counts as contact now.
 ///
+/// [`TimingWheel`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/TimingWheel.java#L149
 /// [`SystemTimer`]: https://github.com/apache/kafka/blob/3.9.1/server-common/src/main/java/org/apache/kafka/server/util/timer/SystemTimer.java#L70
 /// [`onGroupLoaded`]: https://github.com/apache/kafka/blob/3.9.1/core/src/main/scala/kafka/coordinator/group/GroupCoordinator.scala#L1214-L1225
 fn expire_lapsed_sessions(
@@ -387,7 +389,7 @@ fn expire_lapsed_sessions(
     monotonic_now: tokio::time::Instant,
 ) -> Wrapper {
     for member_id in group.member_ids() {
-        let session_timeout = group.session_timeout();
+        let session_timeout = group.session_timeout(&member_id);
 
         let silent_for = match group.last_contact(&member_id) {
             Some(last_contact) => contacts
@@ -397,7 +399,7 @@ fn expire_lapsed_sessions(
             None => Some(Duration::MAX),
         };
 
-        if silent_for.is_some_and(|silent_for| silent_for > session_timeout) {
+        if silent_for.is_some_and(|silent_for| silent_for >= session_timeout) {
             debug!(group_id, member_id, ?silent_for, ?session_timeout);
             (group, _) = group.expire_member(now, &member_id);
         }
@@ -430,8 +432,6 @@ fn next_change(
     now: SystemTime,
     monotonic_now: tokio::time::Instant,
 ) -> Option<tokio::time::Instant> {
-    let session_timeout = group.session_timeout();
-
     group
         .member_ids()
         .iter()
@@ -441,7 +441,7 @@ fn next_change(
                 contacts
                     .first_read(group_id, member_id, last_contact)
                     .unwrap_or(monotonic_now)
-                    + session_timeout
+                    + group.session_timeout(member_id)
             })
         })
         .chain(
@@ -1716,6 +1716,7 @@ mod tests {
     use super::*;
 
     pub(super) mod join;
+    mod member_session_timeout;
     mod session_clock;
     mod session_expiry;
 
