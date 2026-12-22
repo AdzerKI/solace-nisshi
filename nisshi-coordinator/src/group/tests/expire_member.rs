@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The expire-member step of the group state machine, and the coordinator's expiry of members
-//! whose stored last contact is older than the session timeout.
+//! The expire-member step of the group state machine.
 
 use pretty_assertions::assert_eq;
 

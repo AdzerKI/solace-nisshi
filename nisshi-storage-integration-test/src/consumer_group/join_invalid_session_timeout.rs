@@ -22,8 +22,8 @@ use nisshi_sans_io::{ErrorCode, join_group_request::JoinGroupRequestProtocol};
 use nisshi_storage::Storage;
 use tokio::time::{Duration, timeout};
 
-// Kafka's `group.max.session.timeout.ms` default. Nisshi has no equivalent config,
-// so this is the boundary the fix hardcodes (see administrator.rs).
+/// Kafka's `group.max.session.timeout.ms` default. Nisshi uses this fixed upper bound in
+/// `nisshi_coordinator::GroupCoordinatorConfig::accepts_session_timeout`.
 const MAX_SESSION_TIMEOUT_MS: i32 = 1_800_000;
 
 fn protocols() -> Vec<JoinGroupRequestProtocol> {
