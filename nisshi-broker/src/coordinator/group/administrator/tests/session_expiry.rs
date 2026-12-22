@@ -14,6 +14,8 @@
 
 //! Tests of how `Controller` expires the members whose sessions have lapsed, by their stored last
 //! contact. Each group is built from the document that storage holds, as `Controller` builds it.
+//! Each test reads the group into [`Contacts`] at `START`, so that the instants it passes on the
+//! monotonic clock run in step with the wall-clock times it passes.
 
 use bytes::Bytes;
 use nisshi_sans_io::join_group_response::JoinGroupResponseMember;
@@ -22,13 +24,42 @@ use pretty_assertions::assert_eq;
 
 use super::super::*;
 
-const GROUP: &str = "group";
-const SESSION_TIMEOUT_MS: i32 = 10_000;
+pub(super) const GROUP: &str = "group";
+pub(super) const SESSION_TIMEOUT_MS: i32 = 10_000;
+pub(super) const SESSION_TIMEOUT: Duration = Duration::from_millis(10_000);
 const REBALANCE_TIMEOUT_MS: i32 = 60_000;
 
 /// Returns the time `millis` after the start of a test.
-fn at(millis: u64) -> SystemTime {
+pub(super) fn at(millis: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_millis(millis)
+}
+
+/// Returns the instant `millis` after the start of a test, on the monotonic clock.
+pub(super) fn monotonic_at(start: tokio::time::Instant, millis: u64) -> tokio::time::Instant {
+    start + Duration::from_millis(millis)
+}
+
+/// Returns the contacts of `group` as read at `start`.
+pub(super) fn read_at(group: &Wrapper, start: tokio::time::Instant) -> Contacts {
+    let mut contacts = Contacts::default();
+    contacts.observe(GROUP, group, start);
+    contacts
+}
+
+/// Settles `group` at `millis` after the start of a test, on both clocks.
+fn settle_at(
+    group: Wrapper,
+    contacts: &Contacts,
+    start: tokio::time::Instant,
+    millis: u64,
+) -> Wrapper {
+    settle_with_sessions(
+        group,
+        GROUP,
+        at(millis),
+        contacts,
+        monotonic_at(start, millis),
+    )
 }
 
 /// Returns members with the given ids, each last in contact at the given time.
@@ -88,7 +119,7 @@ fn forming(
 }
 
 /// Returns a stable group at generation 1, led by `leader`.
-fn formed(leader: &str, last_contacts: &[(&str, u64)]) -> Wrapper {
+pub(super) fn formed(leader: &str, last_contacts: &[(&str, u64)]) -> Wrapper {
     group(
         GroupState::Formed {
             protocol_type: "consumer".to_owned(),
@@ -124,25 +155,32 @@ fn pending_sync(deadline: SystemTime, members: &[&str]) -> Option<PendingSync> {
 
 #[test]
 fn settle_leaves_sessions_to_the_expire_member_step() {
+    let start = tokio::time::Instant::now();
     let group = formed("leader", &[("leader", 0), ("follower", 0)]);
+    let contacts = read_at(&group, start);
 
     let settled = group.clone().settle(GROUP, at(20_000));
     assert_eq!(group, settled);
 
-    let settled = settle_with_sessions(group, GROUP, at(20_000));
+    let settled = settle_at(group, &contacts, start, 20_000);
     assert!(settled.member_ids().is_empty());
 }
 
 #[test]
 fn session_lapses_only_after_the_whole_timeout() {
-    // The follower's last contact is at 0 and the session timeout is 10 s. At exactly 10 s it is
+    let start = tokio::time::Instant::now();
+    let mut contacts = read_at(&formed("leader", &[("leader", 0), ("follower", 0)]), start);
+
+    // The leader's contact at 10 s is read at 10 s on the monotonic clock. The follower's contact
+    // at 0 is read at the start, and the session timeout is 10 s. At exactly 10 s the follower is
     // still in time, and 1 ms later its session has lapsed.
     let group = formed("leader", &[("leader", 10_000), ("follower", 0)]);
+    contacts.observe(GROUP, &group, monotonic_at(start, 10_000));
 
-    let settled = settle_with_sessions(group.clone(), GROUP, at(10_000));
+    let settled = settle_at(group.clone(), &contacts, start, 10_000);
     assert_eq!(group, settled);
 
-    let settled = settle_with_sessions(group, GROUP, at(10_001));
+    let settled = settle_at(group, &contacts, start, 10_001);
     assert_eq!(vec!["leader".to_owned()], settled.member_ids());
 }
 
@@ -156,8 +194,10 @@ fn expiry_that_ends_the_join_phase_keeps_the_members_that_joined() {
         join_phase(at(60_000), &["joined"]),
         None,
     );
+    let start = tokio::time::Instant::now();
+    let contacts = read_at(&group, start);
 
-    let settled = settle_with_sessions(group, GROUP, at(20_000));
+    let settled = settle_at(group, &contacts, start, 20_000);
 
     assert_eq!(vec!["joined".to_owned()], settled.member_ids());
     assert_eq!(2, settled.generation_id());
@@ -174,8 +214,10 @@ fn expiry_that_starts_a_rebalance_keeps_the_members_that_synced() {
         None,
         pending_sync(at(60_000), &["late"]),
     );
+    let start = tokio::time::Instant::now();
+    let contacts = read_at(&group, start);
 
-    let settled = settle_with_sessions(group, GROUP, at(20_000));
+    let settled = settle_at(group, &contacts, start, 20_000);
 
     assert_eq!(vec!["synced".to_owned()], settled.member_ids());
     assert_eq!(
@@ -184,7 +226,10 @@ fn expiry_that_starts_a_rebalance_keeps_the_members_that_synced() {
     );
 }
 
-#[tokio::test]
+/// The coordinator gives the lapsed member a whole session from its first read of the group,
+/// because it can't know how long the member was silent before. Once the session has passed on
+/// the monotonic clock, a join removes the member, and keeps the leader, which sent a heartbeat.
+#[tokio::test(start_paused = true)]
 async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed() -> Result<()> {
     let storage = super::storage("cluster", 111).await?;
     let controller = Controller::with_storage(storage.clone())?;
@@ -201,6 +246,19 @@ async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed()
         .update_group(GROUP, group, None)
         .await
         .map_err(|error| Error::Message(format!("store the group: {error:?}")))?;
+
+    let described = describe(&controller).await?;
+    assert_eq!(vec!["lapsed".to_owned(), "leader".to_owned()], described);
+
+    tokio::time::advance(SESSION_TIMEOUT - Duration::from_millis(1)).await;
+
+    let Body::HeartbeatResponse(heartbeat) = controller.heartbeat(GROUP, 1, "leader", None).await?
+    else {
+        return Err(Error::Message(String::from("not a Heartbeat response")));
+    };
+    assert_eq!(i16::from(ErrorCode::None), heartbeat.error_code);
+
+    tokio::time::advance(Duration::from_millis(2)).await;
 
     // A new member gets MEMBER_ID_REQUIRED at once, after the coordinator has settled the group.
     let protocols = [JoinGroupRequestProtocol::default()
@@ -233,4 +291,30 @@ async fn join_through_the_controller_removes_a_member_whose_session_has_lapsed()
         Wrapper::from_group_detail(stored).member_ids()
     );
     Ok(())
+}
+
+/// Returns the ids of the members that `controller` describes in the group, in order.
+pub(super) async fn describe<O>(controller: &Controller<O>) -> Result<Vec<String>>
+where
+    O: Storage + Clone,
+{
+    let Body::DescribeGroupsResponse(response) = controller
+        .describe_groups(Some(&[GROUP.to_owned()]), false)
+        .await?
+    else {
+        return Err(Error::Message(String::from(
+            "not a DescribeGroups response",
+        )));
+    };
+
+    let mut member_ids = response
+        .groups
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|group| group.members.unwrap_or_default())
+        .map(|member| member.member_id)
+        .collect::<Vec<_>>();
+
+    member_ids.sort();
+    Ok(member_ids)
 }
