@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use nisshi_sans_io::join_group_response::JoinGroupResponse;
 use nisshi_storage::{ArcDynStorage, StorageContainer};
 use pretty_assertions::assert_eq;

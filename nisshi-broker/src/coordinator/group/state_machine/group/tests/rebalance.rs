@@ -19,12 +19,12 @@ use std::assert_matches;
 
 use nisshi_sans_io::{
     heartbeat_response::HeartbeatResponse, join_group_response::JoinGroupResponse,
-    sync_group_response::SyncGroupResponse,
+    sync_group_request::SyncGroupRequestAssignment, sync_group_response::SyncGroupResponse,
 };
 use nisshi_storage::GroupMember;
 use pretty_assertions::assert_eq;
 
-use super::*;
+use super::{super::*, Result};
 
 const GROUP: &str = "group";
 const PROTOCOL_TYPE: &str = "consumer";
@@ -85,7 +85,7 @@ fn held(member_id: &str) -> Reply {
 }
 
 /// A group that each method settles at the given time and then sends a request to, as
-/// [`Controller`] does. A test decides when a member's session has expired, and calls
+/// `Controller` does. A test decides when a member's session has expired, and calls
 /// [`Harness::expire`] then, as `Controller` does from the stored last contact.
 struct Harness {
     group: Option<Wrapper>,

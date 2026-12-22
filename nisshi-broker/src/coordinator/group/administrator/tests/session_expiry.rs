@@ -15,6 +15,9 @@
 //! Tests of how `Controller` expires the members whose sessions have lapsed, by their stored last
 //! contact. Each group is built from the document that storage holds, as `Controller` builds it.
 
+use bytes::Bytes;
+use nisshi_sans_io::join_group_response::JoinGroupResponseMember;
+use nisshi_storage::{GroupMember, GroupRebalance, GroupState, JoinPhase, PendingSync};
 use pretty_assertions::assert_eq;
 
 use super::super::*;
