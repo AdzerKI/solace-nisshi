@@ -16,8 +16,10 @@
 //! file of the client trace diff against a broker on the memory engine, in this process, and
 //! each test checks what the consumers saw and the requests that each one sent.
 //!
-//! The scenarios of `compat/client-diff/scenarios/` also run against Kafka 3.9.1 in the trace
-//! diff. The scenarios in `consumer_scenario/` inject a fault, so they run only here:
+//! Each scenario of `compat/client-diff/scenarios/` that runs `nisshi_client::Consumer` against
+//! Nisshi runs here too, and [`kafka_recording`] compares the run with the scenario's checked-in
+//! recording against Kafka 3.9.1. The scenarios in `consumer_scenario/` inject a fault, so they
+//! run only here:
 //! - `COORDINATOR_NOT_AVAILABLE` comes from the coordinator itself, while its group storage
 //!   fails;
 //! - `COORDINATOR_LOAD_IN_PROGRESS` comes from [`observed::Observed`], because Nisshi's
@@ -30,6 +32,7 @@
 
 mod coordinator;
 mod harness;
+mod kafka_recording;
 mod observed;
 mod producer;
 mod recording;
@@ -66,15 +69,7 @@ macro_rules! scenarios_on {
 
             use super::coordinator;
 
-            #[tokio::test(flavor = "multi_thread")]
-            async fn cooperative_join() -> Result<()> {
-                super::cooperative_join(coordinator::$coordinator()).await
-            }
-
-            #[tokio::test(flavor = "multi_thread")]
-            async fn static_restart() -> Result<()> {
-                super::static_restart(coordinator::$coordinator()).await
-            }
+            super::kafka_recording::kafka_scenarios!($coordinator);
 
             #[tokio::test(flavor = "multi_thread")]
             async fn heartbeats_through_a_storage_outage() -> Result<()> {
@@ -107,41 +102,20 @@ async fn run_to_end(scenario: &ScenarioRun) -> Result<()> {
 /// trace diff's recordings, `nisshi_client::Consumer` against Kafka 3.9.1 sends JoinGroup 6, 5
 /// and 3 times: one request answered `MEMBER_ID_REQUIRED` (KIP-394), then one for each of the
 /// 5, 4 and 2 generations that the member joins.
-async fn cooperative_join<F, C>(coordinator: F) -> Result<()>
+///
+/// The comparison with the recording checks what each member printed, which partitions it
+/// owned and the records it read. It does not compare the requests, so this test counts the
+/// JoinGroup requests and the generations itself.
+async fn cooperative_join<F, C>(name: &str, coordinator: F) -> Result<()>
 where
     F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
     C: Coordinator,
 {
     let mut cluster = Cluster::start(coordinator).await?;
-    let scenario = cluster.scenario(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../compat/client-diff/scenarios/cooperative-join.txt"
-    )))?;
+    let scenario = cluster.scenario(&kafka_recording::scenario_text(name)?)?;
     run_to_end(&scenario).await?;
+    let recording = kafka_recording::compare(name, &scenario, &mut cluster).await?;
 
-    for member in ["m1", "m2"] {
-        assert_eq!(3, scenario.assignment(member, "two")?.len(), "{member}");
-    }
-    let mut owned = BTreeSet::new();
-    for member in ["m1", "m2", "m3"] {
-        let assignment = scenario.assignment(member, "three")?;
-        assert_eq!(2, assignment.len(), "{member}");
-        owned.extend(assignment);
-    }
-    assert_eq!(6, owned.len());
-
-    let mut read = BTreeSet::new();
-    for member in ["m1", "m2", "m3"] {
-        for record in scenario.events(member, "record") {
-            ensure!(
-                read.insert((record["partition"].to_string(), record["offset"].as_i64())),
-                "{member} read {record} again"
-            );
-        }
-    }
-    assert_eq!(18, read.len());
-
-    let recording = cluster.recording().await?;
     let joins = join_counts(&recording, &["m1", "m2", "m3"])?;
     let generations = joins
         .values()
@@ -190,27 +164,19 @@ where
 /// `nisshi_client::Consumer` against Kafka 3.9.1 sends JoinGroup 3 times from m1, which gets no
 /// `MEMBER_ID_REQUIRED` as a static member, and 2 times from m2, and the group has 2
 /// generations.
-async fn static_restart<F, C>(coordinator: F) -> Result<()>
+///
+/// The comparison with the recording checks each member's partitions at each step. This test
+/// counts the JoinGroup requests and the generations, which the comparison does not compare.
+async fn static_restart<F, C>(name: &str, coordinator: F) -> Result<()>
 where
     F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
     C: Coordinator,
 {
     let mut cluster = Cluster::start(coordinator).await?;
-    let scenario = cluster.scenario(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../compat/client-diff/scenarios/static-restart.txt"
-    )))?;
+    let scenario = cluster.scenario(&kafka_recording::scenario_text(name)?)?;
     run_to_end(&scenario).await?;
+    let recording = kafka_recording::compare(name, &scenario, &mut cluster).await?;
 
-    let m1 = scenario.assignment("m1", "both")?;
-    let m2 = scenario.assignment("m2", "both")?;
-    assert_eq!(1, m1.len());
-    assert_eq!(1, m2.len());
-    assert_eq!(m2, scenario.assignment("m2", "away")?);
-    assert_eq!(m1, scenario.assignment("m1", "back")?);
-    assert_eq!(m2, scenario.assignment("m2", "back")?);
-
-    let recording = cluster.recording().await?;
     let joins = join_counts(&recording, &["m1", "m2"])?;
     assert_eq!(
         BTreeMap::from([("m1", 3), ("m2", 2)]),

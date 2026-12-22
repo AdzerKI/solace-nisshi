@@ -19,14 +19,14 @@ use std::{
     fs::{self, File},
     io,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process,
     sync::{Arc, Mutex, PoisonError},
     thread,
     time::Duration,
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use nisshi_broker::{
     broker::{Broker, builtin_storage_factories},
     coordinator::group::Coordinator,
@@ -167,10 +167,11 @@ impl Cluster {
     pub(crate) fn scenario(&self, scenario: &str) -> Result<ScenarioRun> {
         let barriers = Arc::new(MemoryBarriers::default());
         let events = Arc::new(CollectedEvents::default());
+        let suffix = alphanumeric_string(10).to_lowercase();
         let run = Run::parse(
             scenario,
             self.proxy_addr.to_string(),
-            alphanumeric_string(10).to_lowercase(),
+            suffix.clone(),
             Arc::clone(&barriers) as Arc<dyn Barriers>,
             Arc::clone(&events) as Arc<dyn nisshi_client_scenario::Events>,
         )?;
@@ -180,6 +181,7 @@ impl Cluster {
             barriers,
             events,
             producer: Arc::new(WireProducer::new(self.broker_addr)),
+            suffix,
         })
     }
 
@@ -191,6 +193,16 @@ impl Cluster {
             .await
             .map_err(|_| anyhow!("the proxy did not stop"))???;
         Recording::read(&self.recording)
+    }
+
+    /// Returns the path of the proxy's recording, once [`Cluster::recording`] has stopped the
+    /// proxy. Until then, the proxy may still hold lines that it has not written.
+    pub(crate) fn recording_path(&self) -> Result<&Path> {
+        ensure!(
+            self.proxy.is_finished(),
+            "the proxy still runs, so its recording may lack lines"
+        );
+        Ok(&self.recording)
     }
 }
 
@@ -231,6 +243,8 @@ pub(crate) struct ScenarioRun {
     pub(crate) barriers: Arc<MemoryBarriers>,
     events: Arc<CollectedEvents>,
     producer: Arc<dyn Producer>,
+    /// The suffix of the run's topic and group names.
+    suffix: String,
 }
 
 impl ScenarioRun {
@@ -311,6 +325,16 @@ impl ScenarioRun {
             .filter(|(_, kind)| *kind == ActorKind::Consumer)
             .map(|(name, _)| name.to_owned())
             .collect()
+    }
+
+    /// Returns every event that the actors printed, in order.
+    pub(crate) fn all_events(&self) -> Vec<Value> {
+        self.events.events()
+    }
+
+    /// Returns the suffix of the run's topic and group names.
+    pub(crate) fn suffix(&self) -> &str {
+        &self.suffix
     }
 
     /// Returns the events of `member`, `event` in order.
