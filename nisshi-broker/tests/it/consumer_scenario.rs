@@ -53,6 +53,7 @@ use pretty_assertions::assert_eq;
 
 use crate::common::outage_storage::{Failing, transient};
 use harness::{Cluster, HANG_GUARD, ScenarioRun};
+use kafka_recording::Compared;
 use recording::{Exchange, Recording};
 
 /// The limit of a whole scenario. It only ends a hang: the interpreter limits each step.
@@ -104,19 +105,11 @@ async fn run_to_end(scenario: &ScenarioRun) -> Result<()> {
 /// 5, 4 and 2 generations that the member joins.
 ///
 /// The comparison with the recording checks what each member printed, which partitions it
-/// owned and the records it read. It does not compare the requests, so this test counts the
-/// JoinGroup requests and the generations itself.
-async fn cooperative_join<F, C>(name: &str, coordinator: F) -> Result<()>
-where
-    F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
-    C: Coordinator,
-{
-    let mut cluster = Cluster::start(coordinator).await?;
-    let scenario = cluster.scenario(&kafka_recording::scenario_text(name)?)?;
-    run_to_end(&scenario).await?;
-    let recording = kafka_recording::compare(name, &scenario, &mut cluster).await?;
-
-    let joins = join_counts(&recording, &["m1", "m2", "m3"])?;
+/// owned and the records it read. It does not compare the requests, so this check counts the
+/// JoinGroup requests and the generations in the recording that the comparison read.
+fn cooperative_join(compared: &Compared) -> Result<()> {
+    let recording = compared.recording();
+    let joins = join_counts(recording, &["m1", "m2", "m3"])?;
     let generations = joins
         .values()
         .flat_map(|joined| joined.generations.iter().copied())
@@ -125,7 +118,7 @@ where
         .into_iter()
         .map(|member| {
             answered(
-                &recording,
+                recording,
                 member,
                 SyncGroupRequest::KEY,
                 ErrorCode::RebalanceInProgress,
@@ -165,19 +158,12 @@ where
 /// `MEMBER_ID_REQUIRED` as a static member, and 2 times from m2, and the group has 2
 /// generations.
 ///
-/// The comparison with the recording checks each member's partitions at each step. This test
-/// counts the JoinGroup requests and the generations, which the comparison does not compare.
-async fn static_restart<F, C>(name: &str, coordinator: F) -> Result<()>
-where
-    F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
-    C: Coordinator,
-{
-    let mut cluster = Cluster::start(coordinator).await?;
-    let scenario = cluster.scenario(&kafka_recording::scenario_text(name)?)?;
-    run_to_end(&scenario).await?;
-    let recording = kafka_recording::compare(name, &scenario, &mut cluster).await?;
-
-    let joins = join_counts(&recording, &["m1", "m2"])?;
+/// The comparison with the recording checks each member's partitions at each step. This check
+/// counts the JoinGroup requests and the generations in the recording that the comparison read,
+/// which the comparison does not compare.
+fn static_restart(compared: &Compared) -> Result<()> {
+    let recording = compared.recording();
+    let joins = join_counts(recording, &["m1", "m2"])?;
     assert_eq!(
         BTreeMap::from([("m1", 3), ("m2", 2)]),
         joins

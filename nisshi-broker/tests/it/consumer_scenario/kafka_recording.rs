@@ -36,31 +36,34 @@ const CLIENT_DIFF: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../compat/client
 /// Makes a test of each scenario that runs in process on `$coordinator`, and the test
 /// `every_scenario_is_compared`, from one list.
 ///
-/// Each entry names the test, the scenario and the function that runs it, which takes the
-/// scenario's name and the coordinator's factory. A scenario without checks of its own runs
-/// through [`run_and_compare`].
+/// Each entry names the test and the scenario. Every test runs its scenario through
+/// [`run_and_compare`], so no scenario skips the comparison. An entry with `then CHECK` also
+/// passes the proxy's recording that the comparison read to `CHECK`, for what the comparison does
+/// not compare.
 macro_rules! kafka_scenarios {
     ($coordinator:ident) => {
         $crate::consumer_scenario::kafka_recording::kafka_scenarios!(@tests $coordinator;
-            assign_seek_pause = "assign-seek-pause"
-                => $crate::consumer_scenario::kafka_recording::run_and_compare,
-            auto_commit = "auto-commit"
-                => $crate::consumer_scenario::kafka_recording::run_and_compare,
-            commit_restart = "commit-restart"
-                => $crate::consumer_scenario::kafka_recording::run_and_compare,
-            cooperative_join = "cooperative-join" => $crate::consumer_scenario::cooperative_join,
-            eager_takeover = "eager-takeover"
-                => $crate::consumer_scenario::kafka_recording::run_and_compare,
-            offset_reset = "offset-reset"
-                => $crate::consumer_scenario::kafka_recording::run_and_compare,
-            static_restart = "static-restart" => $crate::consumer_scenario::static_restart,
+            assign_seek_pause = "assign-seek-pause",
+            auto_commit = "auto-commit",
+            commit_restart = "commit-restart",
+            cooperative_join = "cooperative-join" then $crate::consumer_scenario::cooperative_join,
+            eager_takeover = "eager-takeover",
+            offset_reset = "offset-reset",
+            static_restart = "static-restart" then $crate::consumer_scenario::static_restart,
         );
     };
-    (@tests $coordinator:ident; $($test:ident = $name:literal => $run:path),* $(,)?) => {
+    (@tests $coordinator:ident;
+        $($test:ident = $name:literal $(then $check:path)?),* $(,)?) => {
         $(
             #[tokio::test(flavor = "multi_thread")]
             async fn $test() -> anyhow::Result<()> {
-                $run($name, super::coordinator::$coordinator()).await
+                let _compared = $crate::consumer_scenario::kafka_recording::run_and_compare(
+                    $name,
+                    super::coordinator::$coordinator(),
+                )
+                .await?;
+                $($check(&_compared)?;)?
+                Ok(())
             }
         )*
 
@@ -81,9 +84,9 @@ pub(crate) fn scenario_text(name: &str) -> Result<String> {
     fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
 }
 
-/// Runs the scenario `name` on a broker whose group coordinator `coordinator` builds, and
-/// compares the run with the scenario's recording.
-pub(crate) async fn run_and_compare<F, C>(name: &str, coordinator: F) -> Result<()>
+/// Runs the scenario `name` on a broker whose group coordinator `coordinator` builds, compares
+/// the run with the scenario's recording, and returns the proxy's recording of the run.
+pub(crate) async fn run_and_compare<F, C>(name: &str, coordinator: F) -> Result<Compared>
 where
     F: Fn(ArcDynStorage) -> C + Send + Sync + 'static,
     C: Coordinator,
@@ -91,7 +94,7 @@ where
     let mut cluster = Cluster::start(coordinator).await?;
     let scenario = cluster.scenario(&scenario_text(name)?)?;
     run_to_end(&scenario).await?;
-    compare(name, &scenario, &mut cluster).await.map(drop)
+    compare(name, &scenario, &mut cluster).await
 }
 
 /// Stops the proxy of `cluster`, compares the run of `scenario`, the scenario `name` that ran
@@ -100,11 +103,7 @@ where
 ///
 /// The run's files go beside the test's log, in a folder whose name ends in `.run`, so that a
 /// failed comparison keeps what it compared.
-pub(crate) async fn compare(
-    name: &str,
-    scenario: &ScenarioRun,
-    cluster: &mut Cluster,
-) -> Result<Recording> {
+async fn compare(name: &str, scenario: &ScenarioRun, cluster: &mut Cluster) -> Result<Compared> {
     let recording = cluster.recording().await?;
     let trace = cluster.recording_path()?;
     let report = Recordings::new(Path::new(CLIENT_DIFF)).compare(
@@ -118,7 +117,18 @@ pub(crate) async fn compare(
         &trace.with_extension("run"),
     )?;
     ensure!(report.passed, "{}", report.lines.join("\n"));
-    Ok(recording)
+    Ok(Compared(recording))
+}
+
+/// The proxy's recording of a run that matched the scenario's Kafka recording. Only
+/// [`run_and_compare`] makes one, so a check that takes it can't run on a scenario that skipped
+/// the comparison.
+pub(crate) struct Compared(Recording);
+
+impl Compared {
+    pub(crate) fn recording(&self) -> &Recording {
+        &self.0
+    }
 }
 
 /// Fails unless `compared` names each scenario that runs in process exactly once, and no
