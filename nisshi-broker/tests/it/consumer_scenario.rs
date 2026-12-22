@@ -36,6 +36,7 @@ mod kafka_recording;
 mod observed;
 mod producer;
 mod recording;
+mod replay;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
